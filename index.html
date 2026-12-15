@@ -47,6 +47,10 @@ a.card{display:block;text-decoration:none;color:inherit}
 .ibtn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:44px;height:44px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--mu);cursor:pointer}
 .ibtn.del{color:var(--redtx)}
 .ibtn.plain{border-color:transparent;background:transparent}
+.ibtn.pin{color:var(--mu)}.ibtn.pin[aria-pressed="true"]{color:var(--ac)}
+.hc{position:relative}.hc>.hdel{position:absolute;top:12px;right:44px;width:40px;height:40px}
+.days{display:flex;gap:4px;margin-top:10px}.days .chip{flex:1 1 0;min-width:0;padding:0;justify-content:center}
+.fixtag{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:6px;background:var(--acbg);color:var(--ac);font-size:11px;font-weight:700;vertical-align:1px}
 .pill{display:inline-block;flex:0 0 auto;padding:3px 10px;border-radius:12px;font-size:13px;font-weight:700;white-space:nowrap}
 .p-red{background:var(--red);color:var(--redtx)}.p-amb{background:var(--amb);color:var(--ambtx)}.p-grn{background:var(--acbg);color:var(--ac)}
 .nav{display:flex;gap:4px;padding:4px;border-radius:14px;background:var(--track)}
@@ -104,7 +108,7 @@ details summary{cursor:pointer;min-height:44px;display:flex;align-items:center;f
 const KEY = 'lifelog.v1';
 let memOnly = false;
 const defaults = () => ({
-  v: 1, tabs: { shop: false, meal: false },
+  v: 1, tabs: { shop: false, meal: false }, fixed: [],
   budgets: {}, plans: {}, expenses: [],
   cats: ['주거', '정기구독료', '교통', '휴대폰 통신비', '식비', '쇼핑', '문화생활', '기타'],
   foods: [], shop: [], recipes: [], tasks: [], pending: [],
@@ -118,6 +122,10 @@ function load() {
   return defaults();
 }
 let db = load();
+if (!Array.isArray(db.fixed)) db.fixed = [];
+/* 한 번 넣은 달은 기록해서, 지운 내역이 다시 생기지 않게 */
+db.fixed.forEach(f => { if (!f.done) f.done = [...new Set([...(f.skip || []), ...db.expenses.filter(e => e.fixed === f.id).map(e => e.month)])]; });
+db.tasks.forEach(x => { if (x.type === 'chore' && x.repeat && !x.rr) x.rr = x.repeat; });
 function save() { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { memOnly = true; } }
 
 /* ---------- 도구 ---------- */
@@ -136,7 +144,8 @@ const addMonths = (m, k) => { let [y, mo] = m.split('-').map(Number); mo += k; y
 const mlabel = m => { const [y, mo] = m.split('-'); return `${y}년 ${+mo}월`; };
 const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3);
 const norm = s => String(s).replace(/\s+/g, '').toLowerCase();
-const num = v => Math.max(0, Math.round(Number(v) || 0));
+const num = v => Math.max(0, Math.round(Number(String(v ?? '').replace(/[^\d.]/g, '')) || 0));
+const comma = v => { const s = String(v ?? '').replace(/\D/g, '').replace(/^0+(?=\d)/, ''); return s ? Number(s).toLocaleString('ko-KR') : ''; };
 function dayChip(d) {
   if (d < 0) return { t: `${-d}일 지남`, c: 'p-red' };
   if (d === 0) return { t: '오늘', c: 'p-amb' };
@@ -157,11 +166,54 @@ const planOf = m => latest(db.plans, m) ?? { income: [], savings: [] };
 const spentOf = m => db.expenses.filter(e => e.month === m).reduce((a, e) => a + e.amount, 0);
 function ensurePlan(m) { if (!db.plans[m]) db.plans[m] = JSON.parse(JSON.stringify(planOf(m))); return db.plans[m]; }
 const sum = a => a.reduce((x, i) => x + i.amount, 0);
+/* 고정 지출: 시작 달부터 매달 자동으로 들어가요 */
+function applyFixed(m) {
+  if (m > curMonth()) return false; let ch = false;
+  db.fixed.forEach(f => {
+    if (m < f.from || (f.until && m > f.until) || (f.skip || []).includes(m) || (f.done || []).includes(m)) return;
+    (f.done = f.done || []).push(m); ch = true;
+    if (db.expenses.some(e => e.fixed === f.id && e.month === m)) return;
+    db.expenses.push({ id: uid(), month: m, cat: f.cat, name: f.name, amount: f.amount, fixed: f.id });
+  });
+  return ch;
+}
+function applyAllFixed() { if (!db.fixed.length) return false; let m = db.fixed.reduce((a, f) => f.from < a ? f.from : a, curMonth()), ch = false; for (let i = 0; i < 240 && m <= curMonth(); i++, m = addMonths(m, 1)) ch = applyFixed(m) || ch; return ch; }
+const fixedOn = (e, m) => { const f = e.fixed && db.fixed.find(x => x.id === e.fixed); return !!(f && (!f.until || f.until >= addMonths(m, 1))); };
+/* 할 일·일정 반복 */
+const RR = { none: '없음', d: '매일', w: '매주', '2w': '2주마다', m: '매달', '3m': '3개월마다', '6m': '6개월마다', y: '매년', wd: '요일 지정' };
+const MSTEP = { m: 1, '3m': 3, '6m': 6, y: 12 };
+const addM = (s, k, want) => { const d = parse(s); const y = d.getFullYear(), mo = d.getMonth() + k; const last = new Date(y, mo + 1, 0).getDate(); return ymd(new Date(y, mo, Math.min(want ?? d.getDate(), last))); };
+const startOf = x => x.date || x.created || todayS();
+function occursOn(x, s) {
+  const st = startOf(x); if (s < st) return false;
+  if (x.rr === 'd') return true;
+  if (x.rr === 'wd') return (x.days || []).includes(parse(s).getDay());
+  if (x.rr === 'w' || x.rr === '2w') return diff(s, st) % (x.rr === 'w' ? 7 : 14) === 0;
+  if (MSTEP[x.rr]) { const a = parse(st), b = parse(s), md = (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth(); if (md % MSTEP[x.rr]) return false; const last = new Date(b.getFullYear(), b.getMonth() + 1, 0).getDate(); return b.getDate() === Math.min(a.getDate(), last); }
+  return s === st;
+}
+function nextOcc(x, from = todayS()) { let d = parse(from < startOf(x) ? startOf(x) : from); for (let i = 0; i < 400; i++) { const s = ymd(d); if (occursOn(x, s)) return s; d.setDate(d.getDate() + 1); } return null; }
+const isRep = x => x.rr && x.rr !== 'none';
+const rrLabel = x => { const s = parse(startOf(x));
+  if (x.rr === 'wd') return '매주 ' + [1, 2, 3, 4, 5, 6, 0].filter(i => (x.days || []).includes(i)).map(i => WD[i]).join('·');
+  if (x.type === 'chore') return RR[x.rr] || '';
+  if (x.rr === 'w' || x.rr === '2w') return `${RR[x.rr]} ${WD[s.getDay()]}요일`;
+  if (x.rr === 'y') return `매년 ${s.getMonth() + 1}/${s.getDate()}`;
+  if (MSTEP[x.rr]) return `${RR[x.rr]} ${s.getDate()}일`;
+  return RR[x.rr] || ''; };
+/* 집안일: 끝낸 날부터 다음 예정일을 다시 셈 */
+function nextAfter(x, base) {
+  if (x.rr === 'wd') { const d = parse(base); for (let i = 0; i < 8; i++) { d.setDate(d.getDate() + 1); if ((x.days || []).includes(d.getDay())) return ymd(d); } return base; }
+  if (MSTEP[x.rr]) return addM(base, MSTEP[x.rr]);
+  const d = parse(base); d.setDate(d.getDate() + ({ d: 1, w: 7, '2w': 14 }[x.rr] || 1)); return ymd(d);
+}
 
 const I = {
   back: '<svg width="22" height="22" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.5 4.5 7 10l5.5 5.5"/></svg>',
   chev: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--mu)"><path d="M7.5 4.5 13 10l-5.5 5.5"/></svg>',
   trash: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M8 5.5V3.8c0-.4.3-.8.8-.8h2.4c.5 0 .8.4.8.8v1.7M5.2 5.5l.7 10.2c0 .7.6 1.3 1.3 1.3h5.6c.7 0 1.3-.6 1.3-1.3l.7-10.2M8.3 9v4.8M11.7 9v4.8"/></svg>',
+  pin: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 2.8h6M8.2 2.8v4.4L5.4 10.6v1.2h9.2v-1.2l-2.8-3.4V2.8M10 11.8V17.5"/></svg>',
+  pinOn: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 2.8h6M8.2 2.8v4.4L5.4 10.6v1.2h9.2v-1.2l-2.8-3.4V2.8z"/><path d="M10 11.8V17.5" fill="none"/></svg>',
   plus: '<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 3.5v11M3.5 9h11"/></svg>',
   wallet: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10h18"/><circle cx="16.5" cy="14.5" r="1"/></svg>',
   fridge: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M6 11h12M9 7v1.5M9 14v3"/></svg>',
@@ -345,12 +397,19 @@ function reco() {
 }
 function todayItems() {
   const t = todayS();
-  return db.tasks.filter(x => x.type === 'todo' ? (x.done ? x.doneAt === t : (!x.date || x.date <= t)) : x.type === 'chore' ? (x.date <= t || x.lastDone === t) : false)
+  return db.tasks.filter(x => x.type === 'todo' ? (isRep(x) ? occursOn(x, t) : x.done ? x.doneAt === t : (!x.date || x.date <= t)) : x.type === 'chore' ? ((x.date <= t && !x.done) || x.lastDone === t) : false)
     .sort((a, b) => (isDone(a) - isDone(b)));
 }
-const isDone = x => x.type === 'todo' ? !!x.done : x.lastDone === todayS();
+const isDone = x => x.type === 'todo' ? (isRep(x) ? x.doneAt === todayS() : !!x.done) : x.lastDone === todayS();
 
 /* ---------- 홈 ---------- */
+const CORE = ['spend', 'food', 'check'];
+const TABS = [
+  ['spend', '#/spend', I.wallet, '생활비 계산기'], ['food', '#/food', I.fridge, '식품 유통기한'], ['check', '#/check', I.check, '체크리스트'],
+  ['shop', '#/shop', I.cart, '장보기 목록', 0, 0, '유통기한이 지난 식품을 바로 담아요', '먹고 싶은 것, 생필품, 특별히 사야 할 것을 적어둬요. 유통기한이 지난 식품은 한 번 눌러 목록에 담을 수 있어요.'],
+  ['meal', '#/meal', I.fork, '식단 계획', 0, 0, '남은 재료로 만들 요리를 찾아요', '냉장고 재료로 만들 수 있는 요리를 자동으로 추천하고, 부족한 재료는 장보기 목록에 담을 수 있어요. 메뉴 룰렛도 있어요.']
+];
+const tabOn = k => CORE.includes(k) ? db.tabs[k] !== false : !!db.tabs[k];
 function home() {
   const m = curMonth(), b = budgetOf(m), s = spentOf(m), rem = b - s;
   const pct = b ? Math.min(100, s / b * 100) : 0;
@@ -382,21 +441,16 @@ function home() {
     : `<div class="mu" style="margin-top:16px">오늘의 추천</div><div class="big" style="margin-top:2px;font-size:${rc[0] ? 24 : 22}px">${rc[0] ? E(rc[0].r.title) : '추천할 요리가 없어요'}</div>` +
       (rc[0] ? `<div style="margin-top:8px;font-size:13px;color:var(--ambtx)">${E(rc[0].first.food)} ${dayChip(rc[0].first.d).t}${rc[0].lack.length ? ' · 부족한 재료 ' + rc[0].lack.length + '개' : ' · 재료가 다 있어요'}</div>` : '');
   const sugOpen = ui.sopen;
-  const sug = [];
-  if (!db.tabs.shop) sug.push(['shop', I.cart, '장보기 목록', '유통기한이 지난 식품을 바로 담아요', '먹고 싶은 것, 생필품, 특별히 사야 할 것을 적어둬요. 유통기한이 지난 식품은 한 번 눌러 목록에 담을 수 있어요.']);
-  if (!db.tabs.meal) sug.push(['meal', I.fork, '식단 계획', '남은 재료로 만들 요리를 찾아요', '내 요리를 등록해두면 냉장고 재료로 만들 수 있는 요리를 추천하고, 부족한 재료는 장보기 목록에 담을 수 있어요. 메뉴 룰렛도 있어요.']);
+  const sug = TABS.filter(x => !tabOn(x[0])).map(x => [x[0], x[2], x[3], ...(x[6] ? [x[6], x[7]] : ['예전에 지운 탭이에요', '다시 추가하면 홈에 나와요. 지우기 전에 적어둔 기록은 그대로 남아 있어요.'])]);
+  const bodies = { spend: budgetBody, food: foodBody, check: checkBody, shop: shopBody, meal: mealBody };
   return `
   <header class="hdr" style="gap:6px">${readerBird(76)}<h1 style="flex:none">생활 기록</h1><span class="leaves" aria-hidden="true"><svg class="lf" viewBox="0 0 24 24" width="20" height="20" style="transform:rotate(-20deg)" aria-hidden="true"><path d="M4 20C4 9 11 3 21 3c0 10-6 17-15 17z" fill="#6DBE7B"/><path d="M5 19C9 13 13 9 18 6" stroke="#2F8F5B" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg><svg class="lf" viewBox="0 0 24 24" width="14" height="14" style="transform:rotate(25deg)" aria-hidden="true"><path d="M4 20C4 9 11 3 21 3c0 10-6 17-15 17z" fill="#6DBE7B"/><path d="M5 19C9 13 13 9 18 6" stroke="#2F8F5B" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg><svg class="lf" viewBox="0 0 24 24" width="17" height="17" style="transform:rotate(-5deg)" aria-hidden="true"><path d="M4 20C4 9 11 3 21 3c0 10-6 17-15 17z" fill="#6DBE7B"/><path d="M5 19C9 13 13 9 18 6" stroke="#2F8F5B" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg></span></header>
   ${memOnly ? '<div class="nudge"><h2>저장이 되지 않는 환경이에요</h2><div class="mu" style="margin-top:6px">이 브라우저에서는 데이터를 저장할 수 없어서, 페이지를 닫으면 사라져요. 일반 브라우저 창에서 열어주세요.</div></div>' : ''}
   <p style="margin:0;font-size:15px;font-weight:500;color:var(--mu)">${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 ${WD[d.getDay()]}요일</p>
-  ${homeCard('#/spend', I.wallet, '생활비 계산기', budgetBody)}
-  ${homeCard('#/food', I.fridge, '식품 유통기한', foodBody)}
-  ${homeCard('#/check', I.check, '체크리스트', checkBody)}
-  ${db.tabs.shop ? homeCard('#/shop', I.cart, '장보기 목록', shopBody) : ''}
-  ${db.tabs.meal ? homeCard('#/meal', I.fork, '식단 계획', mealBody) : ''}
+  ${TABS.filter(x => tabOn(x[0])).map(x => `<div class="hc">${homeCard(x[1], x[2], x[3], bodies[x[0]])}<button class="ibtn plain hdel" data-act="tabdel" data-k="${x[0]}" aria-label="${x[3]} 탭 홈에서 지우기">${I.trash}</button></div>`).join('') || emptyMsg('홈에 탭이 없어요. 아래에서 다시 추가해보세요')}
   ${sug.length ? `<div style="display:flex;flex-direction:column;gap:12px;margin-top:8px"><h2 class="h3">이런 탭도 어때요?</h2>
     <div class="chips" style="gap:12px">${sug.map(s => `<button class="sug" aria-expanded="${sugOpen === s[0]}" data-act="sug" data-k="${s[0]}"><span class="ico">${s[1]}</span><span style="font-size:15px;font-weight:700">${s[2]}</span><span class="mu" style="line-height:1.5">${s[3]}</span></button>`).join('')}</div>
-    ${sug.filter(s => s[0] === sugOpen).map(s => `<div class="card"><div class="h2">${s[2]}</div><p style="margin:8px 0 0;font-size:14px;line-height:1.6;color:var(--mu)">${s[4]}</p><button class="btn big2" style="margin-top:16px" data-act="addtab" data-k="${s[0]}">홈에 추가</button></div>`).join('')}</div>` : ''}
+    ${sug.filter(s => s[0] === sugOpen).map(s => `<div class="card"><div class="h2">${s[2]}</div><p style="margin:8px 0 0;font-size:14px;line-height:1.6;color:var(--mu)">${s[4]}</p><button class="btn big2" style="margin-top:16px" data-act="addtab" data-k="${s[0]}">${db.tabs['_' + s[0]] ? '다시 추가' : '홈에 추가'}</button></div>`).join('')}</div>` : ''}
   <details class="card" style="padding:4px 20px"><summary>데이터 백업 · 복원</summary>
     <p class="mu" style="line-height:1.6">모든 기록은 이 기기의 브라우저에만 저장돼요. 브라우저 데이터를 지우거나 기기를 바꾸면 사라지니, 가끔 백업해두세요.</p>
     <label class="f" for="bk">백업 내용 (복사해서 보관하세요)</label>
@@ -432,14 +486,14 @@ function spend() {
     <form data-form="spend-add" id="sform">
       <div class="field" style="margin-top:12px"><label class="f" for="sc">항목</label><select id="sc" name="cat">${db.cats.map(c => `<option ${c === ui.sprefill ? 'selected' : ''}>${E(c)}</option>`).join('')}</select></div>
       <div class="field" style="margin-top:12px"><label class="f" for="sn">세부 이름 (선택)</label><input id="sn" name="name" type="text" placeholder="예: 월세, 넷플릭스, 택시" maxlength="30"></div>
-      <div class="field" style="margin-top:12px"><label class="f" for="sa">금액 (원)</label><input id="sa" name="amount" type="number" inputmode="numeric" min="1" required placeholder="0"></div>
+      <div class="field" style="margin-top:12px"><label class="f" for="sa">금액 (원)</label><input id="sa" class="money" name="amount" type="text" inputmode="numeric" autocomplete="off" required placeholder="0"></div>
       <button class="btn big2" style="margin-top:16px" type="submit">${I.plus}지출 추가</button>
     </form>
     <form data-form="cat-add" class="cg" style="margin-top:14px"><label class="sr" for="nc">새 항목 이름</label><input id="nc" name="cat" type="text" maxlength="12" placeholder="새 항목 이름"><button class="btn line" type="submit" style="flex:0 0 auto">항목 추가</button></form>
   </section>
-  <section aria-labelledby="h-list" style="display:flex;flex-direction:column;gap:8px"><h2 class="h3" id="h-list">${+m.slice(5)}월 지출 내역</h2>
+  <section aria-labelledby="h-list" style="display:flex;flex-direction:column;gap:8px"><h2 class="h3" id="h-list">${+m.slice(5)}월 지출 내역</h2><p class="mu" style="margin:-2px 0 0;font-size:13px">핀을 누르면 다음 달부터 매달 같은 금액으로 들어가요.</p>
     <div class="list">${cats.map(x => `<div class="it" style="padding:6px 0"><div class="row" style="min-height:48px"><span class="grow t">${E(x.c)}</span><strong>${won(x.total)}원</strong><button class="ibtn plain" data-act="prefill" data-c="${E(x.c)}" aria-label="${E(x.c)}에 지출 추가">${I.plus}</button></div>
-      ${x.items.map(e => `<div class="row" style="min-height:44px;padding-left:12px"><span class="grow mu" style="font-size:14px">${E(e.name || '(이름 없음)')}</span><span style="font-size:14px">${won(e.amount)}원</span><button class="ibtn plain del" data-act="edel" data-id="${e.id}" aria-label="${E(e.name || x.c)} 삭제">${I.trash}</button></div>`).join('')}</div>`).join('')}
+      ${x.items.slice().sort((a, b2) => fixedOn(b2, m) - fixedOn(a, m)).map(e => { const on = fixedOn(e, m); return `<div class="row" style="min-height:44px;padding-left:12px;gap:0"><span class="grow mu" style="font-size:14px">${E(e.name || '(이름 없음)')}${on ? '<span class="fixtag">고정</span>' : ''}</span><span style="font-size:14px;margin-right:4px">${won(e.amount)}원</span><button class="ibtn plain pin" data-act="epin" data-id="${e.id}" aria-pressed="${on}" aria-label="${E(e.name || x.c)} ${on ? '고정 해제' : '매달 고정'}">${on ? I.pinOn : I.pin}</button><button class="ibtn plain del" data-act="edel" data-id="${e.id}" aria-label="${E(e.name || x.c)} 삭제">${I.trash}</button></div>`; }).join('')}</div>`).join('')}
       <div class="row" style="min-height:56px;justify-content:space-between;border-top:1px solid var(--bd)"><strong>합계</strong><strong style="font-size:18px">${won(s)}원</strong></div></div></section>
   ${ratio.length ? `<section class="card"><h2 class="h2">카테고리별 지출 비율</h2><div style="display:flex;flex-direction:column;gap:14px;margin-top:16px">${ratio.map(x => `<div><div class="row" style="justify-content:space-between;font-size:14px"><span>${E(x.c)}</span><span><b>${(x.total / s * 100).toFixed(1)}%</b> <span class="mu">${won(x.total)}원</span></span></div><div class="bar" style="margin-top:6px" aria-hidden="true"><i style="width:${x.total / s * 100}%"></i></div></div>`).join('')}</div></section>` : ''}
   <section class="card"><h2 class="h2">월별 지출 정리</h2>
@@ -454,10 +508,12 @@ function budget() {
   const inc = sum(p.income), sav = sum(p.savings), left = inc - b - sav;
   const w = x => inc > 0 ? Math.max(0, Math.min(100, x / inc * 100)) : 0;
   const sec = (k, title, items, ph) => `<section class="card"><h2 class="h2">${+m.slice(5)}월 ${title}</h2>
-    ${items.length ? `<div style="margin-top:8px">${items.map(i => `<div class="row" style="min-height:56px;border-bottom:1px solid var(--bd2)"><span class="grow t" style="font-size:16px;font-weight:600">${E(i.name)}</span><label class="sr" for="a${i.id}">${E(i.name)} 금액</label><input id="a${i.id}" type="number" inputmode="numeric" min="0" value="${i.amount}" data-chg="plan-amt" data-k="${k}" data-id="${i.id}" style="width:130px;text-align:right"><button class="ibtn plain del" data-act="pdel" data-k="${k}" data-id="${i.id}" aria-label="${E(i.name)} 삭제">${I.trash}</button></div>`).join('')}</div>` : emptyMsg('아직 없어요')}
+    ${items.length ? `<div style="margin-top:8px">${items.map(i => `<div class="row" style="min-height:56px;border-bottom:1px solid var(--bd2)"><span class="grow t" style="font-size:16px;font-weight:600">${E(i.name)}</span><label class="sr" for="a${i.id}">${E(i.name)} 금액</label><input id="a${i.id}" class="money" type="text" inputmode="numeric" autocomplete="off" value="${won(i.amount)}" data-chg="plan-amt" data-k="${k}" data-id="${i.id}" style="width:130px;text-align:right"><button class="ibtn plain del" data-act="pdel" data-k="${k}" data-id="${i.id}" aria-label="${E(i.name)} 삭제">${I.trash}</button></div>`).join('')}</div>` : emptyMsg('아직 없어요')}
     <div class="row" style="justify-content:space-between;margin-top:8px"><strong>총${title}</strong><strong style="font-size:18px">${won(sum(items))}원</strong></div>
-    <form data-form="plan-add" data-k="${k}" class="cg" style="margin-top:14px;flex-wrap:wrap"><label class="sr" for="n${k}">이름</label><input id="n${k}" name="name" type="text" required maxlength="20" placeholder="${ph}" style="flex:1 1 120px;width:auto"><label class="sr" for="v${k}">금액</label><input id="v${k}" name="amount" type="number" inputmode="numeric" min="0" required placeholder="금액" style="flex:1 1 100px;width:auto"><button class="btn line" type="submit" style="flex:0 0 auto">추가</button></form></section>`;
+    <form data-form="plan-add" data-k="${k}" class="cg" style="margin-top:14px;flex-wrap:wrap"><label class="sr" for="n${k}">이름</label><input id="n${k}" name="name" type="text" required maxlength="20" placeholder="${ph}" style="flex:1 1 120px;width:auto"><label class="sr" for="v${k}">금액</label><input id="v${k}" class="money" name="amount" type="text" inputmode="numeric" autocomplete="off" required placeholder="금액" style="flex:1 1 100px;width:auto"><button class="btn line" type="submit" style="flex:0 0 auto">추가</button></form></section>`;
   return `${hdr('생활비 계산기', '#/home', 'coin')}${nav('budget')}${monthBar(m)}
+  <section class="card"><h2 class="h2">월 예산</h2><p class="mu" style="line-height:1.6;margin:6px 0 0">매달 같은 금액으로 이어져요. 바꾸면 이번 달부터 새 금액이 적용되고, 지난달 기록은 그대로예요.</p>
+    <form data-form="budget-set" class="cg" style="margin-top:14px"><label class="sr" for="bud">지출 예산</label><input id="bud" class="money" name="b" type="text" inputmode="numeric" autocomplete="off" value="${b ? won(b) : ''}" placeholder="지출 예산 (원)" required><button class="btn" type="submit" style="flex:0 0 auto">저장</button></form></section>
   <section class="card"><div class="mu" style="font-weight:600">아직 배분하지 않은 금액</div>
     <div class="big ${left < 0 ? 'neg' : ''}" style="margin-top:4px">${won(Math.abs(left))}<small>원</small></div>
     <div class="mu" style="margin-top:4px">${left < 0 ? '수입보다 많이 배분했어요' : `수입 ${won(inc)} − 예산 ${won(b)} − 저축 ${won(sav)}`}</div>
@@ -465,8 +521,7 @@ function budget() {
     <div class="mu" style="margin-top:8px">예산 ${w(b).toFixed(1)}% · 저축 ${w(sav).toFixed(1)}% · 남음 ${w(left).toFixed(1)}%</div>` : ''}</section>
   ${sec('income', '수입', p.income, '예: 월급, 부수익')}
   ${sec('savings', '저축', p.savings, '예: 예적금, 연금저축')}
-  <section class="card"><h2 class="h2">월 예산</h2><p class="mu" style="line-height:1.6;margin:6px 0 0">매달 같은 금액으로 이어져요. 바꾸면 이번 달부터 새 금액이 적용되고, 지난달 기록은 그대로예요.</p>
-    <form data-form="budget-set" class="cg" style="margin-top:14px"><label class="sr" for="bud">지출 예산</label><input id="bud" name="b" type="number" inputmode="numeric" min="0" value="${b || ''}" placeholder="지출 예산 (원)" required><button class="btn" type="submit" style="flex:0 0 auto">저장</button></form></section>`;
+`;
 }
 
 /* ---------- 식품 ---------- */
@@ -504,22 +559,27 @@ function foodadd() {
 }
 
 /* ---------- 체크리스트 ---------- */
-function taskRow(x, mode) {
+function taskRow(x, mode, n) {
   const dn = isDone(x);
   let sub = '';
-  if (mode === 'ev') { const d = diff(x.date); sub = `${mdw(x.date)}`; var c = dayChip(d); }
-  if (mode === 'ch') { const d = diff(x.date); sub = `${REP[x.repeat][0]} · ${d <= 0 && !dn ? (d === 0 ? '오늘' : -d + '일 지남') : 'D-' + d}`; }
+  if (mode === 'ev') { const dt = n || x.date, d = diff(dt); sub = mdw(dt) + (isRep(x) ? ' · ' + rrLabel(x) : ''); var c = dayChip(d); }
+  if (mode === 't' && x.type === 'todo' && isRep(x)) sub = rrLabel(x);
+  if (mode === 'ch') { const d = diff(x.date); sub = `${isRep(x) ? rrLabel(x) : '한 번'} · ${x.done ? '완료' : d <= 0 && !dn ? (d === 0 ? '오늘' : -d + '일 지남') : 'D-' + d}`; }
+  if (mode === 't' && x.type === 'chore' && isRep(x)) sub = rrLabel(x);
   return `<div class="it ${dn ? 'done' : ''}"><div class="main">${mode === 'ev' ? '' : `<input class="check" type="checkbox" ${dn ? 'checked' : ''} data-chg="tdone" data-id="${x.id}" aria-label="${E(x.title)} 완료">`}<div class="grow"><div class="t">${E(x.title)}</div>${sub ? `<div class="mu" style="margin-top:2px">${sub}</div>` : ''}</div>${mode === 'ev' ? `<span class="pill ${c.c}">${c.t}</span>` : ''}<button class="ibtn plain del" data-act="tdel" data-id="${x.id}" aria-label="${E(x.title)} 삭제">${I.trash}</button></div></div>`;
 }
 function check() {
   const ti = todayItems(), dn = ti.filter(isDone).length;
-  const ev = db.tasks.filter(x => x.type === 'event' && diff(x.date) >= 0).sort((a, b) => a.date.localeCompare(b.date));
-  const ch = db.tasks.filter(x => x.type === 'chore').sort((a, b) => a.date.localeCompare(b.date));
+  const ev = db.tasks.filter(x => x.type === 'event').map(x => ({ x, n: isRep(x) ? nextOcc(x) : x.date })).filter(o => o.n && diff(o.n) >= 0).sort((a, b) => a.n.localeCompare(b.n));
+  const t0 = todayS();
+  const up = db.tasks.filter(x => x.type === 'todo' && !todayItems().includes(x)).map(x => ({ x, n: isRep(x) ? nextOcc(x) : (!x.done && x.date > t0 ? x.date : null) })).filter(o => o.n).sort((a, b) => a.n.localeCompare(b.n));
+  const ch = db.tasks.filter(x => x.type === 'chore' && (!x.done || x.lastDone === todayS())).sort((a, b) => a.date.localeCompare(b.date));
   return `${hdr('체크리스트', '#/home', 'check')}
   <section class="card"><div class="row"><div class="grow"><div class="mu" style="font-weight:600">오늘 할 일</div><div class="big" style="margin-top:2px">${dn}<small style="color:var(--mu);font-weight:500;margin:0 6px 0 2px">/ ${ti.length}</small><small style="margin:0">완료</small></div></div><a class="btn" href="#/checkadd">${I.plus}추가</a></div>
     <div class="bar" style="margin-top:14px" aria-hidden="true"><i style="width:${ti.length ? dn / ti.length * 100 : 0}%"></i></div></section>
   <section style="display:flex;flex-direction:column;gap:8px"><h2 class="h3">오늘 할 일</h2>${ti.length ? `<div class="list">${ti.map(x => taskRow(x, 't')).join('')}</div>` : emptyMsg('오늘 할 일이 없어요')}</section>
-  <section style="display:flex;flex-direction:column;gap:8px"><h2 class="h3">다가오는 일정</h2>${ev.length ? `<div class="list">${ev.map(x => taskRow(x, 'ev')).join('')}</div>` : emptyMsg('예정된 일정이 없어요')}</section>
+  ${up.length ? `<section style="display:flex;flex-direction:column;gap:8px"><h2 class="h3">예정된 할 일</h2><div class="list">${up.map(o => taskRow(o.x, 'ev', o.n)).join('')}</div></section>` : ''}
+  <section style="display:flex;flex-direction:column;gap:8px"><h2 class="h3">다가오는 일정</h2>${ev.length ? `<div class="list">${ev.map(o => taskRow(o.x, 'ev', o.n)).join('')}</div>` : emptyMsg('예정된 일정이 없어요')}</section>
   <section style="display:flex;flex-direction:column;gap:8px"><h2 class="h3">집안일 · 교체 주기</h2>${ch.length ? `<div class="list">${ch.map(x => taskRow(x, 'ch')).join('')}</div>` : emptyMsg('정수기 필터, 에어컨 청소처럼<br>주기적으로 하는 일을 추가해보세요')}</section>`;
 }
 function checkadd() {
@@ -527,8 +587,10 @@ function checkadd() {
   <form data-form="task-add" class="card">
     <label class="f" for="tt">제목</label><input id="tt" name="title" type="text" required maxlength="40" placeholder="예: 정수기 필터 교체" autocomplete="off">
     <div class="field"><div class="f" id="tk">종류</div><div class="chips" role="radiogroup" aria-labelledby="tk">${[['todo', '할 일'], ['event', '일정'], ['chore', '집안일']].map((k, i) => `<label class="chip"><input type="radio" name="type" value="${k[0]}" ${i === 0 ? 'checked' : ''} data-chg="ttype">${k[1]}</label>`).join('')}</div></div>
-    <div class="field"><label class="f" for="td" id="tdl">날짜 (비워두면 오늘)</label><input id="td" name="date" type="date"><div class="mu" id="tdn" style="margin-top:6px;display:none">반복하는 일은 다음 예정일이에요.</div></div>
-    <div class="field" id="repw" style="display:none"><label class="f" for="tr">반복</label><select id="tr" name="repeat">${Object.entries(REP).map(([k, v]) => `<option value="${k}">${v[0]}</option>`).join('')}</select></div>
+    <div class="field"><label class="f" for="td" id="tdl">날짜 (비워두면 오늘)</label><input id="td" name="date" type="date"><div class="mu" id="tdn" style="margin-top:6px;display:none">집안일은 끝낸 날부터 다음 예정일을 다시 세요.</div></div>
+    <div class="field" id="rrw"><label class="f" for="trr">반복</label><select id="trr" name="rr" data-chg="trr">${Object.entries(RR).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
+      <div class="days" id="rdays" role="group" aria-label="반복할 요일" style="display:none">${[1, 2, 3, 4, 5, 6, 0].map(i => `<label class="chip"><input type="checkbox" name="days" value="${i}">${WD[i]}</label>`).join('')}</div>
+      <div class="mu" id="rrn" style="margin-top:6px;display:none"></div></div>
     <button class="btn big2" style="margin-top:24px" type="submit">추가하기</button>
   </form>`;
 }
@@ -597,6 +659,7 @@ let lastRoute = null;
 function render() {
   const r = (location.hash.replace(/^#\/?/, '') || 'home').split('?')[0];
   const name = routes[r] ? r : 'home';
+  if (applyAllFixed()) save();
   $('#app').innerHTML = routes[name]();
   if (name !== lastRoute) { window.scrollTo(0, 0); lastRoute = name; ui.ask = null; ui.sopen = null; ui.confirmImport = false; }
 }
@@ -611,7 +674,15 @@ document.addEventListener('click', e => {
     case 'undo': if (ui.undo) { ui.undo(); ui.undo = null; $('#toast').innerHTML = ''; } break;
     case 'month': { const m = ui.month || curMonth(); const n = addMonths(m, +t.dataset.d); if (n <= curMonth()) ui.month = n; render(); break; }
     case 'prefill': ui.sprefill = t.dataset.c; render(); { const s = $('#sform'); if (s) { s.scrollIntoView({ block: 'center' }); const i = $('#sa'); i && i.focus({ preventScroll: true }); } } break;
-    case 'edel': del('지출 내역을 삭제했어요', () => { db.expenses = db.expenses.filter(x => x.id !== id); }); break;
+    case 'edel': { const ex = db.expenses.find(x => x.id === id); if (!ex) break; const m = ex.month; const fx = fixedOn(ex, m) ? db.fixed.find(f => f.id === ex.fixed) : null;
+      del(fx ? '삭제하고 고정도 풀었어요. 이전 달 기록은 그대로예요' : '지출 내역을 삭제했어요', () => { if (fx) { fx.until = addMonths(m, -1); db.expenses = db.expenses.filter(e => !(e.fixed === fx.id && e.month > m)); } db.expenses = db.expenses.filter(x => x.id !== id); }); break; }
+    case 'epin': {
+      const ex = db.expenses.find(x => x.id === id); if (!ex) break; const m = ex.month;
+      if (fixedOn(ex, m)) { const fx = db.fixed.find(f => f.id === ex.fixed); fx.until = m; db.expenses = db.expenses.filter(e => !(e.fixed === fx.id && e.month > m)); commit(`${ex.name || ex.cat} 고정을 풀었어요. 다음 달부터 들어가지 않아요`); }
+      else { const old = ex.fixed && db.fixed.find(f => f.id === ex.fixed); if (old) old.until = addMonths(m, -1); const fid = uid(); db.fixed.push({ id: fid, cat: ex.cat, name: ex.name, amount: ex.amount, from: m, done: [m] }); ex.fixed = fid; commit(`${ex.name || ex.cat} 매달 ${won(ex.amount)}원으로 고정했어요`); }
+      break;
+    }
+    case 'tabdel': { const k = t.dataset.k, nm = (TABS.find(x => x[0] === k) || [])[3]; del(`${nm} 탭을 홈에서 지웠어요. 기록은 그대로예요`, () => { db.tabs[k] = false; db.tabs['_' + k] = 1; }); break; }
     case 'pdel': { const m = ui.month || curMonth(); del('삭제했어요', () => { const p = ensurePlan(m); p[t.dataset.k] = p[t.dataset.k].filter(x => x.id !== id); }); break; }
     case 'ffilter': ui.ffilter = t.dataset.v; render(); break;
     case 'qty': { const i = $('#fq'); i.value = Math.max(1, (+i.value || 1) + +t.dataset.d); break; }
@@ -656,16 +727,27 @@ document.addEventListener('change', e => {
   }
   else if (k === 'tdone') {
     const x = db.tasks.find(s => s.id === id); if (!x) return; const today = todayS();
-    if (x.type === 'todo') { x.done = t.checked; x.doneAt = t.checked ? today : null; }
-    else if (t.checked) { x.prevDate = x.date; x.lastDone = today; x.date = nextDate(x.repeat); }
-    else { x.date = x.prevDate || x.date; x.lastDone = null; }
+    if (x.type === 'todo') { if (!isRep(x)) x.done = t.checked; x.doneAt = t.checked ? today : null; }
+    else if (t.checked) { x.prevDate = x.date; x.lastDone = today; if (isRep(x)) x.date = nextAfter(x, today); else x.done = true; }
+    else { x.date = x.prevDate || x.date; x.lastDone = null; x.done = false; }
     commit();
+  }
+  else if (k === 'trr') {
+    const v = t.value; $('#rdays').style.display = v === 'wd' ? '' : 'none';
+    const n = $('#rrn'); n.style.display = v === 'none' ? 'none' : ''; n.textContent = v === 'none' ? '' : '날짜를 비우면 오늘부터 반복해요. 날짜를 정하면 그날부터 시작해요.';
   }
   else if (k === 'plan-amt') { const m = ui.month || curMonth(), p = ensurePlan(m), it = p[t.dataset.k].find(x => x.id === id); if (it) { it.amount = num(t.value); commit(); } }
   else if (k === 'ttype') {
-    const v = t.value; $('#repw').style.display = v === 'chore' ? '' : 'none'; $('#tdn').style.display = v === 'chore' ? '' : 'none';
-    $('#tdl').textContent = v === 'todo' ? '날짜 (비워두면 오늘)' : v === 'event' ? '날짜' : '다음 예정일'; $('#td').required = v !== 'todo';
+    const v = t.value; $('#tdn').style.display = v === 'chore' ? '' : 'none';
+    $('#tdl').textContent = v === 'chore' ? '다음 예정일 (비워두면 오늘)' : '날짜 (비워두면 오늘)';
   }
+});
+document.addEventListener('input', e => {
+  const t = e.target; if (!t.classList || !t.classList.contains('money')) return;
+  const before = t.value.slice(0, t.selectionStart ?? t.value.length).replace(/\D/g, '').length;
+  const v = comma(t.value); if (v === t.value) return; t.value = v;
+  let pos = 0, n = 0; while (pos < v.length && n < before) { if (/\d/.test(v[pos])) n++; pos++; }
+  try { t.setSelectionRange(pos, pos); } catch (er) {}
 });
 function del(msg, fn) {
   const snap = JSON.stringify(db);
@@ -690,10 +772,15 @@ document.addEventListener('submit', e => {
   else if (k === 'plan-add') { const m = ui.month || curMonth(), p = ensurePlan(m); p[f.dataset.k].push({ id: uid(), name: d.name.trim(), amount: num(d.amount) }); commit(); }
   else if (k === 'food-add') { db.foods.push({ id: uid(), name: d.name.trim(), qty: Math.max(1, num(d.qty)), storage: d.storage, expiry: d.expiry }); save(); location.hash = '#/food'; toast(`${d.name.trim()} 추가했어요`); }
   else if (k === 'task-add') {
-    const type = d.type, date = d.date || (type === 'todo' ? '' : ''); if (type !== 'todo' && !d.date) return;
-    const t = { id: uid(), type, title: d.title.trim(), date: type === 'todo' ? (d.date || '') : d.date };
-    if (type === 'todo') { t.done = false; } if (type === 'chore') t.repeat = d.repeat;
+    const type = d.type, rr = d.rr || 'none';
+    const days = [...new FormData(f).getAll('days')].map(Number);
+    if (rr === 'wd' && !days.length) { toast('반복할 요일을 골라주세요'); return; }
+    const t = { id: uid(), type, title: d.title.trim(), date: d.date || (type === 'todo' && rr === 'none' ? '' : todayS()), created: todayS() };
+    if (type !== 'event') t.done = false;
+    if (type === 'chore' && rr === 'wd' && !days.includes(parse(t.date).getDay())) { t.rr = rr; t.days = days; t.date = nextAfter(t, t.date); }
+    if (rr !== 'none') { t.rr = rr; if (rr === 'wd') t.days = days; }
     db.tasks.push(t); save(); location.hash = '#/check';
+    if (type === 'todo') { const n = isRep(t) ? nextOcc(t) : t.date; if (n && n > todayS()) toast(`${t.title} — ${mdw(n)}부터 오늘 할 일에 나와요`); }
   }
   else if (k === 'shop-add') { const it = addShop(d.name.trim(), f.dataset.sec, (d.note || '').trim()); if (!it) { toast('이미 목록에 있어요'); return; } commit(); }
   else if (k === 'recipe-add') { const ing = d.ing.split(/[,，、\n]/).map(s => s.trim()).filter(Boolean); if (!ing.length) return; db.recipes.push({ id: uid(), title: d.title.trim(), ing }); commit(); }
